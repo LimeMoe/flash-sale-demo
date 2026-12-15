@@ -1,0 +1,98 @@
+server:
+  port: 8080
+  tomcat:
+    threads:
+      # 并发上限；压测时线程数不要超过这个值的 3 倍，否则测的是排队不是系统
+      max: 200
+
+spring:
+  application:
+    name: flash-sale-demo
+
+  datasource:
+    driver-class-name: com.mysql.cj.jdbc.Driver
+    # 如果你的 MySQL 不在 3306 或库名不同，只改这一行
+    url: jdbc:mysql://127.0.0.1:3306/seckill?useUnicode=true&characterEncoding=utf8&useSSL=false&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true
+    # ============ 改成你自己安装 MySQL 时设置的密码 ============
+    username: root
+    password: 123456
+    hikari:
+      # 连接池故意开小一点：池子越大，"读-改-写"的竞态窗口越明显
+      maximum-pool-size: 20
+      minimum-idle: 5
+
+  data:
+    redis:
+      host: 127.0.0.1
+      port: 6379
+      database: 0
+      # 超时设短一点，Redis 挂掉时能快速失败，立刻走降级，而不是让请求卡 10 秒
+      timeout: 1000ms
+      connect-timeout: 1000ms
+
+  # Kafka：Spring Boot 自带自动配置，这里只放连接和序列化
+  kafka:
+    bootstrap-servers: 127.0.0.1:9092
+    producer:
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.apache.kafka.common.serialization.StringSerializer
+    consumer:
+      auto-offset-reset: earliest
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      value-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+
+# ============================================================
+# 下面是这次新增的配置。改这里就能调参数，不用改代码。
+# ============================================================
+seckill:
+  rate-limit:
+    # 调成 false 可以关掉限流（想单独测纯 QPS 的时候用）
+    enabled: true
+    # 单用户：桶容量 10，每秒补 5 个。
+    # 意思是一个人最多能瞬间连点 10 次，之后再点就是每分钟 300 次。
+    # 想看限流生效：用同一个 userId 连发 30 次，从第 11 次开始就会返回 4009
+    user-capacity: 10
+    user-rate: 5
+    # 单 IP：给得比较宽，保证正常压测（3000 请求 / 200 并发）不会被误伤。
+    # 生产上这个值要按真实流量定，并且要在网关层也做一层
+    ip-capacity: 3000
+    ip-rate: 3000
+
+  async:
+    queue-key: seckill:queue:order
+    # 消费者线程数。落库是 IO 密集（等 MySQL），线程数略多于核数就够
+    consumers: 4
+    poll-timeout-seconds: 2
+
+  reconcile:
+    enabled: true
+    # 每 60 秒对一次账
+    interval-ms: 60000
+    # 定时对账默认只告警不修复，避免压测过程中把数据改坏
+    auto-fix: false
+
+  # ============ RocketMQ + Kafka（v4 起新增）============
+  # 两个都做成了「可关」：没装中间件也能启动，只是 v4 和支付链路不可用。
+  mq:
+    enabled: true
+    namesrv: 127.0.0.1:9876
+    producer-group: seckill-producer
+    topic-order: seckill-order-topic          # 削峰：下单消息
+    topic-order-delay: seckill-order-delay-topic  # 延迟消息：超时未支付自动取消
+    topic-order-paid: seckill-order-paid-topic    # 事务消息：支付成功后加积分
+    # RocketMQ 延迟等级：1=1s 2=5s 3=10s 4=30s 5=1m 6=2m ... 16=30m 18=2h
+    # 演示用 5 秒，真上线改成 16（30 分钟），改这里一行就行
+    delay-level: 2
+    consumer-threads: 4
+
+  kafka:
+    enabled: true
+    topic-order-created: seckill-order-created
+
+  # 订单超时多久自动取消，不单独配 —— 就是上面 mq.delay-level 决定的。
+  # RocketMQ 延迟等级只有固定档位，所以「改超时时间」这件事只能改 delay-level。
+
+logging:
+  level:
+    com.example.seckill: info
+    org.springframework.jdbc.core: info

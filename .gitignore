@@ -1,0 +1,27 @@
+# ---- 构建产物 ----
+target/
+build/
+out/
+*.class
+*.jar
+*.war
+
+# ---- IDE ----
+.idea/
+.vscode/
+*.iml
+*.ipr
+*.iws
+
+# ---- 本地二进制与数据（Redis / RocketMQ / Kafka 等，几十 MB，不进仓库）----
+tools/
+logs/
+dump.rdb
+*.rdb
+
+# ---- 日志与临时文件 ----
+*.log
+*.tmp
+*.pid
+.DS_Store
+Thumbs.db
