@@ -55,16 +55,19 @@
 | v1 | 无并发保护基线 | 2999* | +1999 | 741 | 259.3ms | 473.9ms | 575.3ms | 818.1ms | 同步 |
 | v2 | Redis Lua + MySQL 事务同步落库 | 1000 | 0 | 727 | 266.2ms | 440.9ms | 545.1ms | 916.3ms | 同步 |
 | v3 | Redis 队列异步削峰（接单阶段） | 1000 | 0 | 835 | 229.4ms | 257.8ms | 269.7ms | 271.7ms | 0.28s |
-| v4 | RocketMQ 削峰（本轮未启动 Broker） | 0 | 0 | - | - | - | - | - | 未实测** |
+| v4 | RocketMQ 异步削峰（接单阶段） | 936（凭证 1096）** | 0 | 465 | 413.6ms | 542.8ms | 556.7ms | 564.1ms | 0.50s |
 
 > `*` v1 压测后 MySQL 剩余库存 `938`、累计订单 `2999`（`2999 + 938 = 3937`，超卖 `1999` 单）；另 1 笔返回 `4004`（高并发下毫秒时间戳 + 4 位随机数订单号碰撞命中 `uk_order_no` 唯一索引）。  
-> `**` 本轮执行 v4 时未启动 RocketMQ Broker，3000 笔请求全部快速失败返回 `5002`，压测后 MySQL 与 Redis 库存均保持 `1000`、订单 `0`（验证了未连接时 fail-fast 且不脏扣库存）；RocketMQ 在线压测数据待启动 `start-mq.bat` 后补测。
+> `**` v4 本轮 RocketMQ Broker 在线。接单阶段返回 `0`（拿到凭证）`1096` 笔、`4001`（已售罄）`1904` 笔；后台落库 `SUCCESS 1096`、耗时 `0.50s`。压测后 MySQL 库存 `63`、累计订单 `936`、Redis 库存 `63`，即 `936 + 63 = 999`，与初始库存 `1000` 相差 `1`（未超卖）。凭证数与落库订单数相差的 `160` 笔，为压测期间延迟关单到期回滚库存所致。`队列剩余 / 消费者已处理` 取自 v3 的 Redis 队列计数器，v4 走 RocketMQ 不经过该队列，故显示 `0`，不代表消费者未工作。压测结束后补跑 `reconcile` 复核：`totalStock=1000, dbStock=1000, orderCount=0, redisStock=1000, balanced=True, problems=[]`——全部订单延迟关单完成后库存精确回到 `1000`，说明收尾时的 `1` 笔差额是回滚在途的瞬时状态，未发生库存泄漏。
 
 **关键结论**：
 - **防超卖闭环有效**：v2 与 v3 均精确成交 `1000` 单、返回 `2000` 笔 `4001`（已售罄），MySQL 与 Redis 剩余库存均为 `0`，超卖为 `0`。
 - **削峰显著压低长尾延迟**：v3 接单阶段相比 v2 同步落库，QPS 由 `727` 提升至 `835`（**+14.9%**），P99 由 `545.1ms` 降至 `269.7ms`（**-50.5%**），最大耗时由 `916.3ms` 降至 `271.7ms`；后台 4 线程 `0.28s` 完成全部 `1000` 笔订单落库（`0` 失败）。
+- **延迟关单回滚链路完整**：v4 压测产生的 `1096` 笔订单全部到期关单后复核 `reconcile`，得到 `dbStock=1000, orderCount=0, redisStock=1000, redisUserCount=0, dbUserCount=0, balanced=True, problems=[]`——MySQL 库存、Redis 库存、订单表与用户已购计数四方精确归零，无脏数据残留；压测收尾时的 `1` 笔差额为回滚在途的瞬时状态，非库存泄漏。
+- **v4 接单阶段慢于 v3**：同为「Redis 扣减 + 消息队列削峰」的两段式链路，v4 接单 QPS 由 v3 的 `835` 降至 `465`（**-44.3%**），平均耗时由 `229.4ms` 升至 `413.6ms`（**+80.3%**），P99 由 `269.7ms` 升至 `556.7ms`（**+106.4%**），最大耗时由 `271.7ms` 升至 `564.1ms`（**+107.6%**）。两者 Redis 操作次数相当（各 5 次：用户级与 IP 级限流 2 次、库存扣减 1 次、结果回写与入队/发送 2 次），差距集中在 `RocketMqProducer.sendOrder()` 中的 `producer.send(msg)` 为**同步阻塞发送**，需等待 Broker 返回 ACK 才继续；而 v3 的 `redis.opsForList().leftPush()` 仅为一次本地 Redis 命令。同步发送的收益是返回前即可确认消息已被 Broker 接收，失败时能当场执行 `rollbackRedis` 与幂等键释放（见 `MqOrderService.submit` 的 `if (!sent)` 分支）；代价是接单链路多一次跨进程网络往返，在 200 并发下被放大为整体吞吐下降。
 
 **功能校验结果（实测）**：
+
 - `ratelimit 30`（`userId=1`，桶容量 `10`、每秒补 `5`）：`0 成功` 1 次、`4003 超过限购` 9 次、`4009 被限流` 20 次，限流与限购分层生效。
 - `idem`：同 `requestId` 连续提交 2 次均返回同一订单号 `SK17985142696917987`；第 3 次不带 `requestId` 被 Redis 已购记录拦截（`4003`）；库存 `1000 → 999`、订单 `0 → 1`。
 - `reconcile`：`totalStock=1000, dbStock=999, orderCount=1, redisStock=999, redisUserCount=1, dbUserCount=1, balanced=True`。
@@ -80,6 +83,58 @@ python stress/stress.py ratelimit 30
 python stress/stress.py idem
 python stress/stress.py reconcile
 ```
+
+### 压测脚本参数说明
+
+`stress/stress.py` 仅依赖 Python 标准库，固定目标 `http://127.0.0.1:8080`、`activityId=1`、初始库存 `1000`。每个工作线程复用一条 HTTP Keep-Alive 长连接，避免把本地 TCP 建连开销计入服务端耗时。
+
+命令格式：`python stress/stress.py <模式> [参数...]`，也可直接双击 `run-stress.bat`（自动切目录并设置 `PYTHONIOENCODING=utf-8`，不带参数时默认跑 `v1 3000 200`）。
+
+#### 压测模式（v1 / v2 / v3 / v4）
+
+| 模式 | 语法 | 总请求（默认） | 并发（默认） | 打到的接口 | 链路 |
+|---|---|---:|---:|---|---|
+| `v1` | `v1 [总请求] [并发]` | 3000 | 200 | `POST /api/seckill/v1/1?userId=` | 纯 MySQL 无锁扣减（复现超卖） |
+| `v2` | `v2 [总请求] [并发]` | 3000 | 200 | `POST /api/seckill/v2/1?userId=` | Redis Lua 预扣 + MySQL 事务同步落库 |
+| `v3` | `v3 [总请求] [并发]` | 3000 | 200 | `POST /api/seckill/v3/1?userId=` | Redis 扣减 + Redis List 队列削峰（两段式） |
+| `v4` | `v4 [总请求] [并发]` | 3000 | 200 | `POST /api/seckill/v4/1?userId=` | Redis 扣减 + RocketMQ 削峰（两段式） |
+
+- **参数含义**：`总请求` = 发出的 HTTP 请求总数；`并发` = `ThreadPoolExecutor` 的 `max_workers`，即同时在途的请求数。
+- **userId 分配**：v1/v2/v3/v4 按 `i + 1` 递增（`1..总请求`），保证每个请求是不同用户，不会被「超过限购」误伤。
+- **两段式（v3 / v4）**：第一段只统计用户实际等待的接单耗时；随后轮询 `GET /api/seckill/result/{ticket}` 直到状态不再是 `PENDING`，单独统计后台落库耗时。
+- **自动重置**：每个压测模式开始前都会调用 `POST /api/admin/reset/1`，把库存重置为 `1000`、清空订单。
+- **压测后自动对账**：跑完会打印「已卖 + 剩余」与初始库存的对比，并给出超卖单数。
+
+自定义参数示例：
+
+```bash
+python stress/stress.py v2 10000 500   # 10000 请求 / 500 并发
+python stress/stress.py v3 5000 100    # 5000 请求 / 100 并发
+```
+
+#### 功能校验模式
+
+| 模式 | 语法 | 参数 | 验证内容 | 依赖 |
+|---|---|---|---|---|
+| `ratelimit` | `ratelimit [次数]` | 次数默认 `30` | 同一个 `userId=1` 连发 N 次，观察 `4009 被限流` 是否出现 | Redis |
+| `idem` | `idem` | 无 | 同一 `requestId` 连发 2 次 + 第 3 次不带 `requestId`，验证只扣一次库存 | Redis + MySQL |
+| `reconcile` | `reconcile` | 无 | 三方对账：Redis 库存 / MySQL 库存 / 订单表是否一致 | Redis + MySQL |
+
+- `ratelimit` 走 v2 接口，配令牌桶（容量 `10`、每秒补 `5`，见 `application.yml` 的 `seckill.ratelimit`）。**必须远大于 10 次**才能看到 `4009`，因为前 10 次会把桶里令牌用完。
+- `idem` 使用 `userId=9999`，第 1、2 次带同一 `requestId`，第 3 次不带；期望两次返回同一订单号、库存只扣 `1`。
+- `reconcile` 只读检查，不修改数据（修复需调 `GET /api/admin/reconcile/{id}?fix=true`）。
+
+#### 常见返回码
+
+| 码 | 含义 | 压测中出现的场景 |
+|---|---|---|
+| `0` | 成功 | 下单成功 |
+| `4001` | 已售罄 | 库存卖光后的正常拒绝 |
+| `4003` | 超过限购 | 同一用户重复下单（`idem` 第 3 次） |
+| `4004` | 重复下单 | 订单号碰撞命中 `uk_order_no`（v1 出现过 1 次） |
+| `4009` | 被限流 | 令牌桶耗尽（`ratelimit` 模式） |
+| `5001` | 异步通道不可用 | Redis 异常导致 v3/v4 队列不可用 |
+| `5002` | MQ 未连接/发送失败 | RocketMQ Broker 未启动（v4 全部失败时） |
 
 ## 快速启动
 
