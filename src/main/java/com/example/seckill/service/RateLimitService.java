@@ -13,19 +13,8 @@ import org.springframework.stereotype.Service;
 import java.util.Collections;
 
 /**
- * 限流。为什么限流要放在最前面？
- *
- * 秒杀接口是所有请求的第一道门，正常情况下 90% 的请求注定失败（已售罄）。
- * 这些请求如果都进到业务逻辑里，就算业务逻辑没错，Tomcat 线程池和数据库连接池也会被打满，
- * 结果是「本来就该失败的人，把本该成功的人也拖死了」。限流的作用是在门口就把他们拦掉。
- *
- * 为什么用 Redis 做而不是本地 Guava RateLimiter？
- * 因为服务要部署多台，本地限流是「每台各限 1000」，实际总量是 1000 × 台数，
- * 扩缩容的时候阈值就失控了。Redis 是全局共享的计数器，多台机器看到的是同一个桶。
- *
- * 用令牌桶而不是固定窗口计数器？
- * 固定窗口在窗口切换的临界点会放过 2 倍的请求（59 秒来 100 个、61 秒又来 100 个），
- * 令牌桶用「按时间连续补充」解决了这个问题。
+ * 基于 Redis Lua 的分布式令牌桶限流（用户级 + IP 级）。
+ * Redis 不可用时默认 fail-open 放行，避免缓存抖动阻断正常下单。
  */
 @Service
 public class RateLimitService {
@@ -66,9 +55,7 @@ public class RateLimitService {
                     "1");
             return pass != null && pass == 1L;
         } catch (DataAccessException e) {
-            // 限流器自己挂了，不能让整个秒杀一起挂 —— 这里选择 fail-open（放行）。
-            // 反过来说：如果你做的是「防刷钱」的场景，就该 fail-close（一律拒绝）。
-            // 这是个需要自己权衡的决定，面试被问到能答上来就是加分。
+            // 限流组件异常时采取 fail-open 放行，优先保障主交易链路可用
             log.warn("限流器不可用，本次放行 scene={} who={}", scene, who, e);
             return true;
         }

@@ -18,15 +18,8 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /**
- * 所有 RocketMQ 发送动作的统一入口。
- * <p>
- * 里面挂了两个 Producer：
- * <ul>
- *   <li>{@link DefaultMQProducer} —— 普通消息（下单削峰、延迟取消）</li>
- *   <li>{@link TransactionMQProducer} —— 事务消息（支付加积分）</li>
- * </ul>
- * 发送失败统一返回 false，由调用方决定是「降级同步处理」还是「直接报错」——
- * 注意这是业务决策，不该藏在工具类里。
+ * RocketMQ 统一发送入口，包含普通/延迟消息 Producer 与事务消息 Producer。
+ * 发送失败统一返回 false，由调用方按业务语义决定回滚或报错。
  */
 @Component
 public class RocketMqProducer {
@@ -68,7 +61,7 @@ public class RocketMqProducer {
             txCheckPool = Executors.newFixedThreadPool(2);
             txProducer = new TransactionMQProducer(cfg.getProducerGroup() + "-tx");
             txProducer.setNamesrvAddr(cfg.getNamesrv());
-            // 回查线程池：Broker 来回查时用它执行，别让它堵住主线程
+            // 回查线程池：Broker 回查本地事务状态时独立执行
             txProducer.setExecutorService(txCheckPool);
             txProducer.setTransactionListener(txListener);
             txProducer.start();
@@ -85,9 +78,7 @@ public class RocketMqProducer {
         return ready;
     }
 
-    /**
-     * 削峰：发一条「去落库」的消息。发失败返回 false，调用方可以选择降级成同步落库。
-     */
+    /** 削峰：发送异步落库消息，失败返回 false 供调用方回滚 */
     public boolean sendOrder(OrderMessage m) {
         if (!ready) {
             return false;
@@ -95,7 +86,7 @@ public class RocketMqProducer {
         try {
             byte[] body = om.writeValueAsBytes(m);
             Message msg = new Message(props.getMq().getTopicOrder(), TAG_CREATE, body);
-            // 用 userId 当 key：同一用户的消息进同一个队列，保证顺序（虽然秒杀场景不强依赖）
+            // setKeys 仅建立 Broker 查询索引便于排查，不参与队列路由；如需按 userId 严格保序需配合 MessageQueueSelector
             msg.setKeys(String.valueOf(m.getUserId()));
             producer.send(msg);
             return true;
@@ -105,11 +96,7 @@ public class RocketMqProducer {
         }
     }
 
-    /**
-     * 延迟消息：订单落库后发一条「5 秒后检查它付没付」。
-     * <p>
-     * 延迟等级在 yml 里配（seckill.mq.delay-level）。生产上这个值 = 订单超时时长。
-     */
+    /** 延迟消息：按配置的 delayLevel 触发超时未支付订单检查 */
     public boolean sendDelayCancel(OrderPayload p) {
         if (!ready) {
             return false;
@@ -126,9 +113,7 @@ public class RocketMqProducer {
         }
     }
 
-    /**
-     * 事务消息：支付。返回 true 表示「本地事务已提交且消息对消费者可见」。
-     */
+    /** 事务消息：返回 true 表示本地事务已提交且消息对积分消费组可见 */
     public boolean sendPaidTransaction(OrderPayload p) {
         if (!ready) {
             return false;
@@ -137,7 +122,7 @@ public class RocketMqProducer {
             Message msg = new Message(props.getMq().getTopicOrderPaid(), TAG_PAID,
                     om.writeValueAsBytes(p));
             msg.setKeys(p.getOrderNo());
-            // 第二个参数 arg 会原样传给 TransactionListener.executeLocalTransaction
+            // 第二个参数 arg 将原样传入 TransactionListener.executeLocalTransaction
             TransactionSendResult r = txProducer.sendMessageInTransaction(msg, p.getOrderNo());
             boolean committed = r != null
                     && r.getLocalTransactionState() == LocalTransactionState.COMMIT_MESSAGE;

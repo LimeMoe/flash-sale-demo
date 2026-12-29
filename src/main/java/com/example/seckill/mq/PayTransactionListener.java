@@ -12,21 +12,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 
 /**
- * 事务消息的「本地事务」+「回查」。
- *
- * <h3>它解决什么问题</h3>
- * 「支付成功后给用户加积分」有两件事：① 把订单改成已支付（本地库）② 发消息通知积分服务。
- * 如果先改库再发消息，发消息失败 → 钱付了没积分；
- * 如果先发消息再改库，改库失败 → 有积分没付钱。
- * 事务消息把这两件事变成一个「要么都成，要么都不成」的协议。
- *
- * <h3>流程（面试要能画出来）</h3>
- * 1. Producer 先给 Broker 发一条「半消息」（此时消费者看不到）
- * 2. Broker 回 ACK 后，执行 {@link #executeLocalTransaction}（这里 = 改订单状态）
- * 3. 返回 COMMIT → Broker 才把消息变成可见，消费者才能消费
- *    返回 ROLLBACK → Broker 直接丢弃
- * 4. 如果第 2 步进程挂了 / 超时没返回，Broker 会**主动回查** {@link #checkLocalTransaction}，
- *    问「这笔到底成没成」，最多回查 15 次。这就是「最终一致」的兜底。
+ * RocketMQ 事务消息监听器：执行支付状态更新的本地事务，并响应 Broker 回查。
  */
 @Component
 public class PayTransactionListener implements TransactionListener {
@@ -63,17 +49,13 @@ public class PayTransactionListener implements TransactionListener {
             log.warn("[事务消息] 订单 {} 状态不允许支付，回滚", orderNo);
             return LocalTransactionState.ROLLBACK_MESSAGE;
         } catch (Exception e) {
-            // 这里必须返回 UNKNOW，让 Broker 来回查 —— 返回 ROLLBACK 就永远丢了
+            // 异常时返回 UNKNOW，等待 Broker 主动回查数据库最终状态
             log.error("[事务消息] 本地事务异常，等 Broker 回查 orderNo={}", orderNo, e);
             return LocalTransactionState.UNKNOW;
         }
     }
 
-    /**
-     * Broker 回查：进程重启 / 网络断开导致上一步没返回时，Broker 会来问「成了吗」。
-     * <p>
-     * 这里查的是数据库里的**最终状态**，而不是内存里的变量 —— 这正是它能兜底的原因。
-     */
+    /** Broker 回查：以数据库订单最终状态为准决定提交或回滚 */
     @Override
     public LocalTransactionState checkLocalTransaction(MessageExt msg) {
         try {

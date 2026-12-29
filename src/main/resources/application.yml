@@ -13,11 +13,10 @@ spring:
     driver-class-name: com.mysql.cj.jdbc.Driver
     # 如果你的 MySQL 不在 3306 或库名不同，只改这一行
     url: jdbc:mysql://127.0.0.1:3306/seckill?useUnicode=true&characterEncoding=utf8&useSSL=false&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true
-    # ============ 改成你自己安装 MySQL 时设置的密码 ============
+    # MySQL 连接密码（按本机环境修改）
     username: root
     password: 123456
     hikari:
-      # 连接池故意开小一点：池子越大，"读-改-写"的竞态窗口越明显
       maximum-pool-size: 20
       minimum-idle: 5
 

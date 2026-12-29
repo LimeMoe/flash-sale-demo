@@ -18,8 +18,7 @@ public class GlobalExceptionHandler {
     }
 
     /**
-     * 命中 uk_user_activity 唯一索引时抛这个。
-     * 能走到这里，说明前面的所有判断都失效了，只有数据库兜住了 —— 这正是它的价值。
+     * 命中唯一索引（如 uk_user_activity_active）时的兜底异常处理。
      */
     @ExceptionHandler(DuplicateKeyException.class)
     public Result<Void> handleDuplicate(DuplicateKeyException e) {

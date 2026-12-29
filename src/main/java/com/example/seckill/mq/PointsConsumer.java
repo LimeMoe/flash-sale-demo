@@ -14,14 +14,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 
 /**
- * 消费「支付成功消息」：给用户加积分。
- *
- * <p>这条消息是**事务消息**投递的 —— 上游保证「订单改成了已支付」和「这条消息能被消费」
- * 要么都发生、要么都不发生。所以这里可以放心地加积分，不用考虑「钱没付但积分到了」。
- *
- * <p>但是！事务消息保证的是「至少一次」，不是「恰好一次」。
- * 网络重发、消费者重启都会导致同一条消息被消费两次，
- * 所以真正要防重复消费的地方在 {@link MqOrderService#handlePaid} 里（用订单号去重）。
+ * 积分消费者：消费事务消息提交后的支付成功事件，消费端按订单号 SETNX 去重。
  */
 @Component
 public class PointsConsumer {

@@ -5,8 +5,7 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.stereotype.Component;
 
 /**
- * 把 application.yml 里 seckill.* 的配置读到这个对象里。
- * 好处：想调限流阈值不用改代码，改 yml 重启就行 —— 面试被问「参数怎么定」时这是加分项。
+ * 秒杀系统配置绑定（seckill.*）。
  */
 @Data
 @Component

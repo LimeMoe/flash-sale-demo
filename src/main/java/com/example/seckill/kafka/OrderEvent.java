@@ -5,11 +5,7 @@ import lombok.Data;
 import lombok.NoArgsConstructor;
 
 /**
- * 订单事件：订单状态一旦变化，就往 Kafka 广播一条。
- * <p>
- * 关键区别 —— 这条消息不是「命令」，是「通告」：
- * 生产者不关心谁在听、听完做什么。以后要加「发短信」「算用户偏好」，
- * 只要再挂一个消费组，订单代码一行都不用改。这就是 Kafka 常说的「解耦」。
+ * 订单生命周期事件，发送至 Kafka 供统计、风控等独立消费组订阅。
  */
 @Data
 @NoArgsConstructor

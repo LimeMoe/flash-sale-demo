@@ -16,11 +16,8 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 
 /**
- * 支付。它比看起来复杂，因为「改订单状态」和「通知下游」必须是一致的。
- *
- * <p>这里用的是 RocketMQ 事务消息，而不是「先改库再发消息」：
- * 后者在「改库成功、发消息失败」时会静默丢消息，用户付了钱却没有积分，
- * 而且没有任何机制能发现 —— 这是最典型的分布式不一致。
+ * 支付服务：通过 RocketMQ 事务消息保证订单状态变更与积分通知最终一致，
+ * 并异步向 Kafka 广播 PAID 事件供统计消费组处理。
  */
 @Service
 public class PaymentService {
@@ -56,7 +53,7 @@ public class PaymentService {
             throw new BizException(5002, "支付失败，请稍后重试");
         }
 
-        // 再广播一条 Kafka 事件给统计/风控（这条不保证强一致，允许丢 —— 它只是「看」的用途）
+        // 广播统计事件（非强一致辅助链路）
         eventPublisher.publish(new OrderEvent("PAID", orderNo, order.getUserId(), order.getActivityId(),
                 order.getAmount() == null ? null : order.getAmount().toPlainString(),
                 System.currentTimeMillis()));

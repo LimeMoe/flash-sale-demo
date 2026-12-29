@@ -8,12 +8,7 @@ import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.stereotype.Component;
 
 /**
- * 往 Kafka 发订单事件。
- * <p>
- * 【重要】这里全程 try-catch 且**不抛异常**：Kafka 挂了绝不能影响下单主流程。
- * 这是「异步解耦」的代价 —— 你必须接受「统计可能少一笔」，
- * 换取「Kafka 挂了用户照样能下单」。反过来如果是扣库存，就绝不能这么写。
- * 面试被追问「消息丢了怎么办」时，答案就是这句话 + 一条对账兜底。
+ * 订单事件生产者；发送异常仅记录日志，不阻断下单与支付主链路。
  */
 @Component
 public class OrderEventPublisher {

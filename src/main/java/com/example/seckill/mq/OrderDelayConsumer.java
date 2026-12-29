@@ -14,20 +14,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 
 /**
- * 消费「延迟消息」：订单超时未支付就自动取消。
- *
- * <h3>为什么用延迟消息，而不是定时任务扫表</h3>
- * 定时扫表（每分钟 SELECT * FROM t_order WHERE status=0 AND create_time < now-15m）：
- * <ul>
- *   <li>订单表几千万行，这个查询会越来越慢，还要加索引、分页、限流</li>
- *   <li>每秒都在扫，99% 的行都是「还没到时间」的白扫</li>
- *   <li>取消时间精度取决于扫描周期（1 分钟粒度）</li>
- * </ul>
- * 延迟消息把「什么时候该检查」交给 MQ 保管，到点精确投递一条，
- * 只有真的需要处理的订单才产生一次数据库操作。
- *
- * <p>RocketMQ 原版只有 18 个固定等级（1s/5s/10s/30s/1m/2m/.../2h），
- * 5.x 支持任意时间。这里用等级，是因为兼容性最好、面试也最常问。
+ * RocketMQ 延迟消息消费者：到期回查订单状态，仍为待支付则执行关单并回滚库存。
  */
 @Component
 public class OrderDelayConsumer {

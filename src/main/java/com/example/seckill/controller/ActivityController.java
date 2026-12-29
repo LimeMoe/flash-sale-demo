@@ -65,13 +65,13 @@ public class ActivityController {
         return Result.ok();
     }
 
-    /** 压测后的对账接口：卖出单数 vs 剩余库存 */
+    /** 统计活动剩余库存、有效订单数与 Redis 缓存库存 */
     @GetMapping("/admin/stat/{id}")
     public Result<Map<String, Object>> stat(@PathVariable long id) {
         return Result.ok(seckillService.stat(id));
     }
 
-    /** 清空订单 + 库存复原 + 重新预热，跑第二遍压测之前调它 */
+    /** 清空活动订单、恢复库存并重新预热 */
     @PostMapping("/admin/reset/{id}")
     public Result<Void> reset(@PathVariable long id) {
         seckillService.reset(id);
@@ -79,9 +79,9 @@ public class ActivityController {
     }
 
     /**
-     * 三方对账：Redis 库存 / MySQL 库存 / 订单表，检查是不是一笔糊涂账。
+     * 三方对账：核对 Redis 库存、MySQL 库存与有效订单表一致性。
      *
-     * @param fix true = 发现不一致就以 MySQL 为准修 Redis。压测跑完之后才能开，跑的时候开会把数据改坏。
+     * @param fix true 时以 MySQL 有效订单为准修复 Redis（压测或流量结束后执行）
      */
     @GetMapping("/admin/reconcile/{id}")
     public Result<Map<String, Object>> reconcile(@PathVariable long id,
@@ -89,7 +89,7 @@ public class ActivityController {
         return Result.ok(reconcileService.reconcile(id, fix));
     }
 
-    /** 健康检查：Redis 通不通、队列里还积压多少、消费者干完多少活 */
+    /** 健康检查：返回 Redis 连通性、降级状态及异步队列统计 */
     @GetMapping("/admin/health")
     public Result<Map<String, Object>> health() {
         Map<String, Object> m = new LinkedHashMap<>();

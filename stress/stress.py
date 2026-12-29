@@ -1,26 +1,18 @@
 # -*- coding: utf-8 -*-
 """
-秒杀压测脚本（只用 Python 标准库，不用 pip 装任何东西）
+秒杀系统压测与功能校验脚本（仅依赖 Python 标准库）。
 
 用法：
-    python stress.py v1 3000 200       # 压有漏洞的同步版，复现超卖
-    python stress.py v2 3000 200       # 压修好的同步版
-    python stress.py v3 3000 200       # 压异步版：先测"接单"速度，再等后台落库
-    python stress.py ratelimit 30      # 同一个用户连点 30 次，看限流是不是生效
-    python stress.py idem              # 同一个 requestId 发两次，看会不会重复下单
+    python stress.py v1 3000 200       # 压测基线版本 v1（复现超卖）
+    python stress.py v2 3000 200       # 压测同步版 v2（Redis Lua + MySQL 事务）
+    python stress.py v3 3000 200       # 压测异步版 v3（Redis 队列削峰）
+    python stress.py v4 3000 200       # 压测异步版 v4（RocketMQ 削峰）
+    python stress.py ratelimit 30      # 验证用户维度令牌桶限流
+    python stress.py idem              # 验证 requestId 幂等与限购
+    python stress.py reconcile         # 执行三方对账检查
 
-参数：版本号  总请求数  并发线程数
-
-压之前记得先预热：
-    curl -X POST http://127.0.0.1:8080/api/admin/preheat/1
-（脚本每轮会自动 reset，所以一般不用手动预热）
-
-⚠️ 一个你必须知道的坑：
-    这个脚本用的是「长连接」——每个线程抓一条 TCP 连接反复用。
-    如果每次请求都新建连接（urllib 的默认行为），你测出来的是 Windows 的
-    TCP 建连开销，不是 Java 服务的处理能力。同一台机器上，新建连接版本
-    大约只有长连接版本的 1/2，而且会把 QPS 压低到看起来"服务端很慢"的样子。
-    面试官问"你压测怎么做的"，这就是个能讲的细节。
+说明：
+    每个工作线程复用一条 HTTP Keep-Alive 长连接，避免将本地 TCP 建连开销误计入服务端耗时。
 """
 import http.client
 import json
@@ -164,7 +156,7 @@ def print_reconcile():
     print(">>> 对账：初始库存 %d，现在 已卖 %d + 剩余 %s = %d"
           % (INIT_STOCK, sold, s["dbStock"], total))
     if sold > INIT_STOCK:
-        print(">>> 超卖了 %d 单  <<<<<< 截图这一行" % (sold - INIT_STOCK))
+        print(">>> 超卖了 %d 单" % (sold - INIT_STOCK))
     elif sold == INIT_STOCK:
         print(">>> 一单没超卖，库存正好卖光")
 
@@ -206,10 +198,22 @@ def mode_sync(ver, total, workers):
 
 
 # ============================================================
-# 异步压测（v3）：两段式
+# 异步压测（v3 / v4）：两段式
 # ============================================================
-def mode_async(total, workers):
-    print("压测版本 = v3（异步：Redis 扣减 + 入队，落库交给后台线程）")
+def extract_ticket(ver, body):
+    if not body or body.get("code") != 0:
+        return None
+    data = body.get("data")
+    if ver == "v3" and isinstance(data, str):
+        return data
+    if ver == "v4" and isinstance(data, dict):
+        return data.get("ticket")
+    return None
+
+
+def mode_async(ver, total, workers):
+    label = "Redis 队列" if ver == "v3" else "RocketMQ"
+    print("压测版本 = %s（异步：Redis 扣减 + %s 削峰）" % (ver, label))
     print("总请求 = %d   并发 = %d（长连接）" % (total, workers))
     reset_and_report()
 
@@ -217,7 +221,7 @@ def mode_async(total, workers):
     t_start = time.perf_counter()
     results = []
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = [pool.submit(one, i + 1, "v3") for i in range(total)]
+        futures = [pool.submit(one, i + 1, ver) for i in range(total)]
         for f in futures:
             results.append(f.result())
     elapsed = time.perf_counter() - t_start
@@ -228,12 +232,13 @@ def mode_async(total, workers):
     for _, body in results:
         c = (body or {}).get("code")
         codes[c] = codes.get(c, 0) + 1
-        if c == 0 and (body or {}).get("data"):
-            tickets.append(body["data"])
+        t = extract_ticket(ver, body)
+        if t:
+            tickets.append(t)
 
     print("【第一段 · 接单】—— 用户实际等待的时间")
     print("总耗时   : %.2f s" % elapsed)
-    print("接单 QPS : %.0f   <<<< 这个数字就是削峰的直接体现" % (total / elapsed))
+    print("接单 QPS : %.0f" % (total / elapsed))
     print_latency(costs)
     print("拿到凭证 : %d 个" % len(tickets))
     print_codes(codes)
@@ -253,7 +258,7 @@ def mode_async(total, workers):
     print("排队结果汇总：")
     for st in sorted(status_count, key=lambda x: -status_count[x]):
         print("   %-8s %d" % (st, status_count[st]))
-    print("落库耗时 : %.2f s（这段时间用户已经在看别的页面了，不占用他的等待）" % drain)
+    print("落库耗时 : %.2f s" % drain)
     print("")
 
     try:
@@ -348,10 +353,10 @@ def main():
     if mode == "reconcile":
         mode_reconcile()
         return
-    if mode == "v3":
+    if mode in ("v3", "v4"):
         total = int(sys.argv[2]) if len(sys.argv) > 2 else 3000
         workers = int(sys.argv[3]) if len(sys.argv) > 3 else 200
-        mode_async(total, workers)
+        mode_async(mode, total, workers)
         return
 
     total = int(sys.argv[2]) if len(sys.argv) > 2 else 3000
