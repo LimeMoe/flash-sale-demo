@@ -105,6 +105,45 @@ def get_json(path):
     return get(path)[1]
 
 
+def die(msg):
+    print("")
+    print(">>> " + msg)
+    sys.exit(1)
+
+
+def _unreachable(body):
+    """_request 连不上时返回 code=-999，这里统一识别。"""
+    return body is None or body.get("code") == -999
+
+
+def preflight():
+    """压测前探活：服务没起就直接退出，别压到一半才抛 KeyError。"""
+    body = get_json("/api/admin/health")
+    if _unreachable(body):
+        die("连不上 %s —— Spring Boot 应用没在运行？\n"
+            "    先启动应用：mvn spring-boot:run\n"
+            "    原始错误：%s" % (BASE, (body or {}).get("msg")))
+    if body.get("code") != 0:
+        die("健康检查失败：code=%s msg=%s" % (body.get("code"), body.get("msg")))
+    data = body.get("data") or {}
+    print("服务就绪：%s" % BASE)
+    print("Redis 状态：%s" % data.get("redis"))
+    return data
+
+
+def require_data(path):
+    """取 body["data"]，失败时给出明确原因而不是 KeyError: 'data'。"""
+    body = get_json(path)
+    if _unreachable(body):
+        die("请求 %s 无响应（服务可能已停止）：%s" % (path, (body or {}).get("msg")))
+    if body.get("code") != 0:
+        die("请求 %s 失败：code=%s msg=%s" % (path, body.get("code"), body.get("msg")))
+    data = body.get("data")
+    if data is None:
+        die("请求 %s 的响应里没有 data 字段：%r" % (path, body))
+    return data
+
+
 def one(user_id, ver, request_id=None):
     url = "/api/seckill/%s/%d?userId=%d" % (ver, ACTIVITY_ID, user_id)
     if request_id:
@@ -132,9 +171,12 @@ def percentile(costs, p):
 
 
 def reset_and_report():
-    post_json("/api/admin/reset/%d" % ACTIVITY_ID)
+    body = post_json("/api/admin/reset/%d" % ACTIVITY_ID)
+    if body is None or body.get("code") != 0:
+        die("重置活动失败：code=%s msg=%s"
+            % ((body or {}).get("code"), (body or {}).get("msg")))
     print("已重置到初始状态（库存 %d，订单清空）" % INIT_STOCK)
-    s = get_json("/api/admin/stat/%d" % ACTIVITY_ID)["data"]
+    s = require_data("/api/admin/stat/%d" % ACTIVITY_ID)
     print("压测前：MySQL 库存 %s，已卖 %s 单，Redis 库存 %s"
           % (s["dbStock"], s["orderCount"], s["redisStock"]))
     print("-" * 64)
@@ -147,7 +189,7 @@ def print_codes(codes):
 
 
 def print_reconcile():
-    s = get_json("/api/admin/stat/%d" % ACTIVITY_ID)["data"]
+    s = require_data("/api/admin/stat/%d" % ACTIVITY_ID)
     sold = s["orderCount"]
     print("-" * 64)
     print("压测后：MySQL 库存 %s，累计订单 %s 单，Redis 库存 %s"
@@ -262,12 +304,11 @@ def mode_async(ver, total, workers):
     print("落库耗时 : %.2f s" % drain)
     print("")
 
-    try:
-        h = get_json("/api/admin/health")["data"]
+    # 队列统计是锦上添花，拿不到就跳过，不影响压测结论
+    h = (get_json("/api/admin/health") or {}).get("data") or {}
+    if h:
         print("队列剩余 : %s，消费者已处理 %s 条，失败 %s 条"
-              % (h["queueDepth"], h["queueConsumed"], h["queueFailed"]))
-    except Exception:
-        pass
+              % (h.get("queueDepth"), h.get("queueConsumed"), h.get("queueFailed")))
     print_reconcile()
 
 
@@ -302,8 +343,11 @@ def mode_ratelimit(times):
 def mode_idem():
     print("幂等演示：同一个 requestId 连发两次，看会不会扣两次库存")
     print("-" * 64)
-    post_json("/api/admin/reset/%d" % ACTIVITY_ID)
-    before = get_json("/api/admin/stat/%d" % ACTIVITY_ID)["data"]
+    body = post_json("/api/admin/reset/%d" % ACTIVITY_ID)
+    if body is None or body.get("code") != 0:
+        die("重置活动失败：code=%s msg=%s"
+            % ((body or {}).get("code"), (body or {}).get("msg")))
+    before = require_data("/api/admin/stat/%d" % ACTIVITY_ID)
 
     rid = "req-%d" % int(time.time() * 1000)
     _, b1 = one(9999, "v2", request_id=rid)
@@ -315,7 +359,7 @@ def mode_idem():
     print("第 3 次（不带 requestId）-> code=%s msg=%s" % (b3.get("code"), b3.get("msg")))
     print("")
 
-    after = get_json("/api/admin/stat/%d" % ACTIVITY_ID)["data"]
+    after = require_data("/api/admin/stat/%d" % ACTIVITY_ID)
     print("库存变化：%s -> %s" % (before["dbStock"], after["dbStock"]))
     print("订单变化：%s -> %s" % (before["orderCount"], after["orderCount"]))
     if b1.get("code") == 0 and b1.get("data") == b2.get("data"):
@@ -329,7 +373,7 @@ def mode_idem():
 def mode_reconcile():
     print("三方对账：Redis 库存 / MySQL 库存 / 订单表")
     print("-" * 64)
-    r = get_json("/api/admin/reconcile/%d" % ACTIVITY_ID)["data"]
+    r = require_data("/api/admin/reconcile/%d" % ACTIVITY_ID)
     for k in ("activityId", "totalStock", "dbStock", "orderCount", "redisStock",
               "redisUserCount", "dbUserCount", "balanced"):
         print("  %-14s %s" % (k, r.get(k)))
@@ -344,6 +388,9 @@ def mode_reconcile():
 
 def main():
     mode = sys.argv[1] if len(sys.argv) > 1 else "v1"
+
+    # 任何模式都先探活：服务没起就直接退出，避免抛 KeyError: 'data'
+    preflight()
 
     if mode == "ratelimit":
         mode_ratelimit(int(sys.argv[2]) if len(sys.argv) > 2 else 30)
