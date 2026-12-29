@@ -5,7 +5,9 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.RowMapper;
 import org.springframework.stereotype.Repository;
 
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 @Repository
 public class OrderDao {
@@ -18,6 +20,8 @@ public class OrderDao {
         o.setActivityId(rs.getLong("activity_id"));
         o.setAmount(rs.getBigDecimal("amount"));
         o.setStatus(rs.getInt("status"));
+        o.setRequestId(rs.getString("request_id"));
+        o.setTicket(rs.getString("ticket"));
         o.setCreateTime(rs.getTimestamp("create_time").toLocalDateTime());
         return o;
     };
@@ -29,53 +33,54 @@ public class OrderDao {
     }
 
     public void insert(SeckillOrder o) {
-        jdbc.update("INSERT INTO t_seckill_order(order_no, user_id, activity_id, amount, status) VALUES (?, ?, ?, ?, 0)",
-                o.getOrderNo(), o.getUserId(), o.getActivityId(), o.getAmount());
+        jdbc.update(
+                "INSERT INTO t_seckill_order(order_no, user_id, activity_id, amount, status, request_id, ticket) "
+                        + "VALUES (?, ?, ?, ?, 0, ?, ?)",
+                o.getOrderNo(), o.getUserId(), o.getActivityId(), o.getAmount(),
+                o.getRequestId(), o.getTicket());
     }
 
     public SeckillOrder findByOrderNo(String orderNo) {
-        List<SeckillOrder> list = jdbc.query("SELECT * FROM t_seckill_order WHERE order_no = ?", ROW, orderNo);
+        List<SeckillOrder> list = jdbc.query(
+                "SELECT * FROM t_seckill_order WHERE order_no = ?", ROW, orderNo);
         return list.isEmpty() ? null : list.get(0);
     }
 
-    /** 压测结束后用它统计"到底卖出去了多少单" */
+    public SeckillOrder findByTicket(String ticket) {
+        if (ticket == null || ticket.isBlank()) {
+            return null;
+        }
+        List<SeckillOrder> list = jdbc.query(
+                "SELECT * FROM t_seckill_order WHERE ticket = ?", ROW, ticket);
+        return list.isEmpty() ? null : list.get(0);
+    }
+
+    /** 统计有效订单数（待支付 0 + 已支付 1），排除已取消订单（2） */
     public int countByActivity(long activityId) {
         Integer n = jdbc.queryForObject(
-                "SELECT COUNT(*) FROM t_seckill_order WHERE activity_id = ?", Integer.class, activityId);
+                "SELECT COUNT(*) FROM t_seckill_order WHERE activity_id = ? AND status IN (0, 1)",
+                Integer.class, activityId);
         return n == null ? 0 : n;
     }
 
-    /** 反复压测前清空这一场的订单 */
     public int deleteByActivity(long activityId) {
         return jdbc.update("DELETE FROM t_seckill_order WHERE activity_id = ?", activityId);
     }
 
-    /**
-     * 支付：把「待支付(0)」改成「已支付(1)」。
-     * <p>
-     * WHERE 里带 status = 0 是故意的 —— 这就是乐观锁：
-     * 两个人同时点支付，只有一个能把 0 改成 1，另一个 update 影响 0 行。
-     * 幂等性靠这一行 SQL 解决，不需要再写业务判断。
-     *
-     * @return true 表示这次真的改了状态（第一次支付）
-     */
+    /** 条件更新实现支付状态乐观锁：仅待支付(0)可流转至已支付(1) */
     public boolean markPaid(String orderNo) {
         return jdbc.update(
-                "UPDATE t_seckill_order SET status = 1 WHERE order_no = ? AND status = 0", orderNo) > 0;
+                "UPDATE t_seckill_order SET status = 1 WHERE order_no = ? AND status = 0",
+                orderNo) > 0;
     }
 
-    /**
-     * 取消：把「待支付(0)」改成「已取消(2)」。
-     *
-     * @return true 表示这次真的取消了 —— 只有 true 才需要回滚库存和 Redis。
-     *         如果订单已经支付 / 已经被取消，这里返回 false，库存不会被重复回滚。
-     */
+    /** 条件更新实现取消状态乐观锁：仅待支付(0)可流转至已取消(2) */
     public boolean cancel(String orderNo) {
         return jdbc.update(
-                "UPDATE t_seckill_order SET status = 2 WHERE order_no = ? AND status = 0", orderNo) > 0;
+                "UPDATE t_seckill_order SET status = 2 WHERE order_no = ? AND status = 0",
+                orderNo) > 0;
     }
 
-    /** 已支付订单数（演示统计用） */
     public int countPaid(long activityId) {
         Integer n = jdbc.queryForObject(
                 "SELECT COUNT(*) FROM t_seckill_order WHERE activity_id = ? AND status = 1",
@@ -83,12 +88,23 @@ public class OrderDao {
         return n == null ? 0 : n;
     }
 
-    /**
-     * 这一场所有下过单的 userId。对账任务要用它和 Redis 里的已购名单做差集，
-     * 差出来的那部分就是「漏单」或者「Redis 多记了」。
-     */
+    /** 有效订单的用户 ID 列表（排除已取消订单） */
     public List<Long> listUserIds(long activityId) {
         return jdbc.queryForList(
-                "SELECT user_id FROM t_seckill_order WHERE activity_id = ?", Long.class, activityId);
+                "SELECT DISTINCT user_id FROM t_seckill_order WHERE activity_id = ? AND status IN (0, 1)",
+                Long.class, activityId);
+    }
+
+    /** 有效订单中每个用户的购买件数，供对账与数值型回填使用 */
+    public Map<Long, Integer> listActiveUserCounts(long activityId) {
+        Map<Long, Integer> counts = new LinkedHashMap<>();
+        jdbc.query(
+                "SELECT user_id, COUNT(*) AS cnt FROM t_seckill_order "
+                        + "WHERE activity_id = ? AND status IN (0, 1) GROUP BY user_id",
+                rs -> {
+                    counts.put(rs.getLong("user_id"), rs.getInt("cnt"));
+                },
+                activityId);
+        return counts;
     }
 }

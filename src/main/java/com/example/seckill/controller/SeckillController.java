@@ -18,14 +18,8 @@ import org.springframework.web.bind.annotation.RestController;
 import java.util.Map;
 
 /**
- * 真实项目里 userId 从登录 token 里取，这里为了你能直接用浏览器调，
- * 做成 query 参数。面试被问"你怎么拿用户身份"时，别照抄这个写法。
- *
- * 整个秒杀请求在这里经过 4 道关，顺序很重要：
- *   ① 限流（最便宜，先挡掉刷接口的）
- *   ② 幂等（挡掉重复提交的）
- *   ③ 扣库存（Redis Lua）
- *   ④ 落库（同步 v2 立刻做 / 异步 v3 丢队列）
+ * 秒杀核心接口（v1 基线复现、v2 同步 Lua+事务落库、v3 Redis 队列异步削峰）。
+ * 演示环境通过 URL 参数传入 userId，生产环境应从登录鉴权上下文解析。
  */
 @RestController
 @RequestMapping("/api/seckill")
@@ -46,21 +40,14 @@ public class SeckillController {
         this.asyncOrderService = asyncOrderService;
     }
 
-    /**
-     * v1：有超卖漏洞的版本，用来复现问题。
-     * 注意它**故意没有加限流** —— 加了你就压不出超卖了，这个接口存在的唯一目的就是复现 bug。
-     */
+    /** v1：保留先读后写竞态，用于复现并发超卖 */
     @PostMapping("/v1/{activityId}")
     public Result<String> v1(@PathVariable long activityId,
                              @RequestParam(defaultValue = "1") long userId) {
         return Result.ok(seckillService.seckillV1(userId, activityId));
     }
 
-    /**
-     * v2：Redis Lua + 数据库兜底 —— 同步链路，走完了限流、幂等、降级。
-     *
-     * @param requestId 客户端生成的唯一 ID（一次点击一个）。不传就不做幂等，传了就保证不会重复下单。
-     */
+    /** v2：Redis Lua 预扣 + MySQL 事务性条件更新与唯一索引兜底（同步链路） */
     @PostMapping("/v2/{activityId}")
     public Result<String> v2(@PathVariable long activityId,
                              @RequestParam(defaultValue = "1") long userId,
@@ -71,13 +58,10 @@ public class SeckillController {
             return blocked;
         }
         return doIdempotent(userId, requestId,
-                () -> seckillService.seckillV2(userId, activityId));
+                () -> seckillService.seckillV2(userId, activityId, requestId));
     }
 
-    /**
-     * v3：异步链路 —— 只做「Redis 扣库存 + 入队」，立刻返回 ticket，落库交给后台。
-     * 前端拿 ticket 去 /api/seckill/result/{ticket} 轮询。
-     */
+    /** v3：Redis 原子扣库存 + List 异步队列削峰，立即返回 ticket */
     @PostMapping("/v3/{activityId}")
     public Result<String> v3(@PathVariable long activityId,
                              @RequestParam(defaultValue = "1") long userId,
@@ -88,7 +72,7 @@ public class SeckillController {
             return blocked;
         }
         return doIdempotent(userId, requestId,
-                () -> asyncOrderService.submit(userId, activityId));
+                () -> asyncOrderService.submit(userId, activityId, requestId));
     }
 
     /** v3 的排队结果 */
@@ -129,7 +113,7 @@ public class SeckillController {
             if (idempotentService.isPending(prev)) {
                 return Result.fail(4010, "请求处理中，请稍后查询");
             }
-            // 这就是幂等的价值：用户重试，拿到的是同一个订单号，库存不会被扣第二次
+            // 重复提交直接返回首次生成的订单号或 ticket
             return Result.ok(prev);
         }
         try {
@@ -137,7 +121,7 @@ public class SeckillController {
             idempotentService.finish(userId, requestId, result);
             return Result.ok(result);
         } catch (RuntimeException e) {
-            // 业务失败（售罄、超限）不是幂等的结果，释放占位让人家能重试
+            // 业务失败释放幂等占位，允许用户重试
             idempotentService.release(userId, requestId);
             throw e;
         }

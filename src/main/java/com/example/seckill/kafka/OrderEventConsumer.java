@@ -7,21 +7,12 @@ import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.kafka.annotation.KafkaListener;
 import org.springframework.stereotype.Component;
 
+import java.time.Duration;
 import java.util.concurrent.TimeUnit;
 
 /**
- * 同一条 Kafka 消息，被两个**互不相干**的下游消费。
- *
- * <p>这就是 Kafka 相对于「生产者直接调下游接口」的核心价值：
- * <ul>
- *   <li>消费组 g-stats：算成交额、下单数 —— 运营要看</li>
- *   <li>消费组 g-risk：同一个用户短时间狂下单 → 风控标记 —— 安全要看</li>
- * </ul>
- * 两个组各自维护自己的 offset，谁挂了、谁积压了，都互不影响。
- * 明天要加「发短信」，再加一个组就行，订单服务完全不用改。
- *
- * <p>面试常问：「两个消费组会不会重复消费？」会 —— 消息是广播给不同组的，组内才是分摊。
- * 所以每个消费者都要自己保证幂等（这里统计是累加，天然允许重放；风控用计数窗口，重放也只是多计一次）。
+ * 订单事件双消费组：g-stats 负责实时统计与 GMV 累加，g-risk 负责 10 秒窗口频次风控。
+ * 两个消费组均基于 (type, orderNo) 通过 Redis SETNX 去重，保证重复投递不重复计数。
  */
 @Component
 public class OrderEventConsumer {
@@ -32,8 +23,10 @@ public class OrderEventConsumer {
     private static final String K_ORDER_COUNT = "seckill:stats:order:count";
     private static final String K_PAID_COUNT = "seckill:stats:paid:count";
     private static final String K_CANCEL_COUNT = "seckill:stats:canceled:count";
+    private static final String K_STATS_DEDUP = "seckill:stats:done:";
     private static final String K_RISK_PREFIX = "seckill:risk:";
     private static final String K_RISK_FLAG = "seckill:risk:flag:";
+    private static final String K_RISK_DEDUP = "seckill:risk:done:";
 
     private final StringRedisTemplate redis;
     private final ObjectMapper om;
@@ -43,7 +36,7 @@ public class OrderEventConsumer {
         this.om = om;
     }
 
-    /** 消费组一：数据统计（累计 GMV、订单数） */
+    /** 消费组一：实时统计（按 type + orderNo 幂等去重） */
     @KafkaListener(
             topics = "${seckill.kafka.topic-order-created}",
             groupId = "g-stats",
@@ -51,6 +44,10 @@ public class OrderEventConsumer {
     public void onStats(String payload) {
         try {
             OrderEvent e = om.readValue(payload, OrderEvent.class);
+            if (!acquireDedup(K_STATS_DEDUP, e, Duration.ofDays(7))) {
+                log.debug("[g-stats] 重复事件幂等跳过 type={} orderNo={}", e.getType(), e.getOrderNo());
+                return;
+            }
             switch (e.getType()) {
                 case "CREATED" -> redis.opsForValue().increment(K_ORDER_COUNT);
                 case "PAID" -> {
@@ -67,7 +64,7 @@ public class OrderEventConsumer {
         }
     }
 
-    /** 消费组二：风控（10 秒窗口内同一用户下单超过 3 次就标记） */
+    /** 消费组二：10 秒固定窗口下单频次风控（按 type + orderNo 幂等去重） */
     @KafkaListener(
             topics = "${seckill.kafka.topic-order-created}",
             groupId = "g-risk",
@@ -78,10 +75,14 @@ public class OrderEventConsumer {
             if (!"CREATED".equals(e.getType())) {
                 return;
             }
+            if (!acquireDedup(K_RISK_DEDUP, e, Duration.ofSeconds(60))) {
+                log.debug("[g-risk] 重复事件幂等跳过 orderNo={}", e.getOrderNo());
+                return;
+            }
             String key = K_RISK_PREFIX + e.getUserId();
             Long n = redis.opsForValue().increment(key);
             if (n != null && n == 1L) {
-                redis.expire(key, 10, TimeUnit.SECONDS);   // 固定窗口：10 秒
+                redis.expire(key, 10, TimeUnit.SECONDS);
             }
             if (n != null && n > 3) {
                 redis.opsForValue().set(K_RISK_FLAG + e.getUserId(), "SUSPECT", 60, TimeUnit.SECONDS);
@@ -90,5 +91,14 @@ public class OrderEventConsumer {
         } catch (Exception ex) {
             log.warn("[g-risk] 消费失败 payload={}", payload, ex);
         }
+    }
+
+    private boolean acquireDedup(String prefix, OrderEvent e, Duration ttl) {
+        if (e.getOrderNo() == null || e.getOrderNo().isBlank() || e.getType() == null) {
+            return true;
+        }
+        String dedupKey = prefix + e.getType() + ":" + e.getOrderNo();
+        Boolean first = redis.opsForValue().setIfAbsent(dedupKey, "1", ttl);
+        return Boolean.TRUE.equals(first);
     }
 }

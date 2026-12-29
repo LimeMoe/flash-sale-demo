@@ -14,5 +14,7 @@ public class SeckillOrder {
     private Long activityId;
     private BigDecimal amount;
     private Integer status;
+    private String requestId;
+    private String ticket;
     private LocalDateTime createTime;
 }

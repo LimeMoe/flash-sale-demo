@@ -5,7 +5,9 @@ import com.example.seckill.entity.SeckillOrder;
 import com.example.seckill.exception.BizException;
 import com.example.seckill.service.MqOrderService;
 import com.example.seckill.service.PaymentService;
+import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.util.StringUtils;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -18,7 +20,7 @@ import java.util.Map;
 import java.util.UUID;
 
 /**
- * v4 及之后的接口：MQ 相关的都在这里，和原来的 v1~v3 分开，方便对比。
+ * RocketMQ 与 Kafka 相关接口（v4 异步下单、支付、积分、统计）。
  */
 @RestController
 @RequestMapping("/api")
@@ -36,21 +38,17 @@ public class OrderController {
         this.redis = redis;
     }
 
-    /**
-     * v4：RocketMQ 削峰版下单。
-     * <p>
-     * 和 v2 的区别只有一处 —— 落库从「同步做」变成「发消息让消费者做」。
-     * Redis 扣减、限流、幂等三件事完全一样。
-     */
+    /** v4：RocketMQ 削峰下单（含用户级 + IP 级双重限流） */
     @PostMapping("/seckill/v4/{activityId}")
     public Result<Map<String, Object>> seckillV4(@PathVariable long activityId,
                                                  @RequestParam long userId,
-                                                 @RequestParam(required = false) String requestId) {
-        String rid = (requestId == null || requestId.isBlank()) ? UUID.randomUUID().toString() : requestId;
-        return Result.ok(mqOrderService.submit(userId, activityId, rid));
+                                                 @RequestParam(required = false) String requestId,
+                                                 HttpServletRequest request) {
+        String rid = StringUtils.hasText(requestId) ? requestId : UUID.randomUUID().toString();
+        return Result.ok(mqOrderService.submit(userId, activityId, rid, clientIp(request)));
     }
 
-    /** 支付：发事务消息，本地事务改状态，成功后异步加积分 */
+    /** 支付：通过 RocketMQ 事务消息保证改订单状态与发积分消息最终一致 */
     @PostMapping("/order/pay/{orderNo}")
     public Result<Map<String, Object>> pay(@PathVariable String orderNo) {
         return Result.ok(paymentService.pay(orderNo));
@@ -65,7 +63,6 @@ public class OrderController {
         return Result.ok(o);
     }
 
-    /** 查积分：证明「支付 → 事务消息 → 积分消费者」这条链路真的通了 */
     @GetMapping("/points/{userId}")
     public Result<Map<String, Object>> points(@PathVariable long userId) {
         Map<String, Object> m = new LinkedHashMap<>();
@@ -75,7 +72,6 @@ public class OrderController {
         return Result.ok(m);
     }
 
-    /** Kafka 两个消费组算出来的统计，用来证明「一条消息、多个下游」 */
     @GetMapping("/admin/stats")
     public Result<Map<String, Object>> stats() {
         Map<String, Object> m = new LinkedHashMap<>();
@@ -84,6 +80,15 @@ public class OrderController {
         m.put("kafkaCanceledCount", num("seckill:stats:canceled:count"));
         m.put("kafkaGmv", decimal("seckill:stats:gmv"));
         return Result.ok(m);
+    }
+
+    private String clientIp(HttpServletRequest request) {
+        String ip = request.getHeader("X-Forwarded-For");
+        if (StringUtils.hasText(ip) && !"unknown".equalsIgnoreCase(ip)) {
+            int i = ip.indexOf(',');
+            return i > 0 ? ip.substring(0, i).trim() : ip.trim();
+        }
+        return request.getRemoteAddr();
     }
 
     private long num(String key) {

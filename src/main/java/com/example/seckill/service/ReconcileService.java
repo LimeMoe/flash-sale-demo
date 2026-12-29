@@ -1,9 +1,10 @@
 package com.example.seckill.service;
 
+import com.example.seckill.config.SeckillProperties;
 import com.example.seckill.dao.ActivityDao;
 import com.example.seckill.dao.OrderDao;
-import com.example.seckill.config.SeckillProperties;
 import com.example.seckill.entity.Activity;
+import com.example.seckill.exception.BizException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.dao.DataAccessException;
@@ -19,69 +20,62 @@ import java.util.Map;
 import java.util.Set;
 
 /**
- * 对账：定时核对 Redis、MySQL、订单表三方的数据是否一致。
- *
- * 为什么必须有这个东西？
- * 因为 Redis 扣减和 MySQL 落库**不在同一个事务里**，这是所有秒杀系统的固有问题。
- * 中途任何一步失败——进程被 kill、MySQL 主从切换、网络抖动——都会留下一笔对不上的账：
- *   · Redis 说卖完了，MySQL 里订单数却少了 3 单（Redis 多扣了）
- *   · MySQL 里有订单，Redis 的已购名单里却没有这个人（Redis 漏记了）
- * 这些差异如果没人管，用户会收到「恭喜你抢到了」然后查不到订单 —— 这是能把公司送上热搜的事故。
- *
- * 对账的定位是**兜底**，不是主流程。它只有在主流程出错时才有用，
- * 而它的价值恰恰在于：出错了你能第一时间知道，而不是等用户投诉。
+ * Redis 库存 / MySQL 库存 / 有效订单表三方对账服务。
+ * 修复时以 MySQL 有效订单（status IN (0, 1)）为准重建 Redis，回填数值型购买计数。
  */
 @Service
 public class ReconcileService {
 
     private static final Logger log = LoggerFactory.getLogger(ReconcileService.class);
 
-    private final SeckillService seckillService;
     private final ActivityDao activityDao;
     private final OrderDao orderDao;
     private final StringRedisTemplate redis;
     private final SeckillProperties props;
 
-    public ReconcileService(SeckillService seckillService,
-                            ActivityDao activityDao,
+    public ReconcileService(ActivityDao activityDao,
                             OrderDao orderDao,
                             StringRedisTemplate redis,
                             SeckillProperties props) {
-        this.seckillService = seckillService;
         this.activityDao = activityDao;
         this.orderDao = orderDao;
         this.redis = redis;
         this.props = props;
     }
 
-    /**
-     * 对账。
-     *
-     * @param fix true = 发现不一致就按「以 MySQL 为准」修复 Redis
-     */
     public Map<String, Object> reconcile(long activityId, boolean fix) {
         Activity a = activityDao.findById(activityId);
         if (a == null) {
-            throw new com.example.seckill.exception.BizException(4006, "活动不存在");
+            throw new BizException(4006, "活动不存在");
         }
 
         int totalStock = a.getTotalStock();
         Integer dbStock = activityDao.findStock(activityId);
-        int orderCount = orderDao.countByActivity(activityId);
+        int activeOrderCount = orderDao.countByActivity(activityId);
+        Map<Long, Integer> dbUserCounts = orderDao.listActiveUserCounts(activityId);
 
         int redisStock;
-        Set<Long> redisUsers = new LinkedHashSet<>();
+        Map<Long, Integer> redisUserCounts = new LinkedHashMap<>();
+        boolean hasCorruptUserEntry = false;
         List<String> problems = new ArrayList<>();
         try {
             String v = redis.opsForValue().get(String.format(SeckillService.KEY_STOCK, activityId));
             redisStock = v == null ? -1 : Integer.parseInt(v);
 
             Map<Object, Object> hash = redis.opsForHash().entries(String.format(SeckillService.KEY_USER, activityId));
-            for (Object k : hash.keySet()) {
+            for (Map.Entry<Object, Object> entry : hash.entrySet()) {
                 try {
-                    redisUsers.add(Long.parseLong(String.valueOf(k)));
-                } catch (NumberFormatException ignored) {
-                    // 脏数据，跳过
+                    long uid = Long.parseLong(String.valueOf(entry.getKey()));
+                    int cnt = Integer.parseInt(String.valueOf(entry.getValue()));
+                    if (cnt > 0) {
+                        redisUserCounts.put(uid, cnt);
+                    } else {
+                        hasCorruptUserEntry = true;
+                        problems.add("Redis 用户已购计数异常（<=0）userId=" + uid + " value=" + entry.getValue());
+                    }
+                } catch (NumberFormatException e) {
+                    hasCorruptUserEntry = true;
+                    problems.add("Redis 用户已购记录格式非法 key=" + entry.getKey() + " value=" + entry.getValue());
                 }
             }
         } catch (DataAccessException e) {
@@ -92,41 +86,48 @@ public class ReconcileService {
             return err;
         }
 
-        Set<Long> dbUsers = new LinkedHashSet<>(orderDao.listUserIds(activityId));
+        Set<Long> redisUsers = redisUserCounts.keySet();
+        Set<Long> dbUsers = dbUserCounts.keySet();
 
-        // 校验 1：库存账 —— 剩余 + 已卖 应该正好等于总量
-        if (dbStock == null || dbStock + orderCount != totalStock) {
-            problems.add("库存不平：剩余 " + dbStock + " + 已卖 " + orderCount
-                    + " = " + ((dbStock == null ? 0 : dbStock) + orderCount) + "，应为 " + totalStock);
+        if (dbStock == null || dbStock + activeOrderCount != totalStock) {
+            problems.add("库存不平：剩余 " + dbStock + " + 有效订单 " + activeOrderCount
+                    + " = " + ((dbStock == null ? 0 : dbStock) + activeOrderCount) + "，应为 " + totalStock);
         }
 
-        // 校验 2：Redis 库存和 MySQL 库存应该一致（压测进行中时会有短暂差异，属正常）
         if (redisStock < 0) {
-            problems.add("Redis 里没有库存 key（Redis 被清空或重启丢了数据），活动会一直返回「未预热」");
+            problems.add("Redis 缺少库存 key，活动将返回未预热");
         } else if (redisStock != (dbStock == null ? 0 : dbStock)) {
             problems.add("Redis 库存 " + redisStock + " ≠ MySQL 库存 " + dbStock);
         }
 
-        // 校验 3：Redis 已购名单 vs 订单表 —— 这是最能暴露「漏单」的一项
         Set<Long> paidInRedisNoOrder = new LinkedHashSet<>(redisUsers);
         paidInRedisNoOrder.removeAll(dbUsers);
         Set<Long> orderButNotInRedis = new LinkedHashSet<>(dbUsers);
         orderButNotInRedis.removeAll(redisUsers);
 
+        List<Long> countMismatchUsers = new ArrayList<>();
+        for (Map.Entry<Long, Integer> e : dbUserCounts.entrySet()) {
+            Integer rc = redisUserCounts.get(e.getKey());
+            if (rc != null && !rc.equals(e.getValue())) {
+                countMismatchUsers.add(e.getKey());
+            }
+        }
+
         if (!paidInRedisNoOrder.isEmpty()) {
-            problems.add("Redis 记了已购但数据库没有订单（漏单）" + paidInRedisNoOrder.size()
-                    + " 人：" + head(paidInRedisNoOrder));
+            problems.add("Redis 已购但 DB 无有效订单 " + paidInRedisNoOrder.size() + " 人：" + head(paidInRedisNoOrder));
         }
         if (!orderButNotInRedis.isEmpty()) {
-            problems.add("数据库有订单但 Redis 没记已购（可能发生在降级期间）" + orderButNotInRedis.size()
-                    + " 人：" + head(orderButNotInRedis));
+            problems.add("DB 有有效订单但 Redis 缺失 " + orderButNotInRedis.size() + " 人：" + head(orderButNotInRedis));
+        }
+        if (!countMismatchUsers.isEmpty()) {
+            problems.add("Redis 与 DB 已购计数不一致 " + countMismatchUsers.size() + " 人：" + head(new LinkedHashSet<>(countMismatchUsers)));
         }
 
         Map<String, Object> m = new LinkedHashMap<>();
         m.put("activityId", activityId);
         m.put("totalStock", totalStock);
         m.put("dbStock", dbStock);
-        m.put("orderCount", orderCount);
+        m.put("orderCount", activeOrderCount);
         m.put("redisStock", redisStock);
         m.put("redisUserCount", redisUsers.size());
         m.put("dbUserCount", dbUsers.size());
@@ -135,28 +136,29 @@ public class ReconcileService {
 
         if (fix && !problems.isEmpty()) {
             List<String> fixed = new ArrayList<>();
-            // 原则：以 MySQL 为准。因为订单是最终要和用户对账的东西，Redis 只是过程状态
+            String stockKey = String.format(SeckillService.KEY_STOCK, activityId);
+            String userKey = String.format(SeckillService.KEY_USER, activityId);
+
             if (dbStock != null && redisStock != dbStock) {
-                redis.opsForValue().set(String.format(SeckillService.KEY_STOCK, activityId), String.valueOf(dbStock));
+                redis.opsForValue().set(stockKey, String.valueOf(dbStock));
                 fixed.add(redisStock < 0
-                        ? "Redis 里没有库存 key（重启丢数据），已按 MySQL 重建为 " + dbStock
+                        ? "已按 MySQL 重建 Redis 库存为 " + dbStock
                         : "Redis 库存已修正为 " + dbStock);
             }
-            if (!paidInRedisNoOrder.isEmpty()) {
-                Object[] fields = paidInRedisNoOrder.stream().map(String::valueOf).toArray();
-                redis.opsForHash().delete(String.format(SeckillService.KEY_USER, activityId), fields);
-                fixed.add("已清理 " + paidInRedisNoOrder.size() + " 条无订单的已购记录");
-            }
-            // 反向也要补：降级期间用户在 MySQL 买了单，Redis 不知道他买过，
-            // 恢复后他能再买一次 —— 必须把订单表里的用户回填进 Redis
-            if (!orderButNotInRedis.isEmpty()) {
-                Map<String, String> backfill = new LinkedHashMap<>();
-                for (Long uid : orderButNotInRedis) {
-                    backfill.put(String.valueOf(uid), "REPAIRED");
+
+            // 以 DB 有效订单的真实计数重建不一致项，确保 seckill.lua 的 tonumber() 始终解析为整数
+            if (hasCorruptUserEntry || !paidInRedisNoOrder.isEmpty() || !orderButNotInRedis.isEmpty() || !countMismatchUsers.isEmpty()) {
+                redis.delete(userKey);
+                if (!dbUserCounts.isEmpty()) {
+                    Map<String, String> backfill = new LinkedHashMap<>();
+                    for (Map.Entry<Long, Integer> e : dbUserCounts.entrySet()) {
+                        backfill.put(String.valueOf(e.getKey()), String.valueOf(e.getValue()));
+                    }
+                    redis.opsForHash().putAll(userKey, backfill);
                 }
-                redis.opsForHash().putAll(String.format(SeckillService.KEY_USER, activityId), backfill);
-                fixed.add("已把 " + orderButNotInRedis.size() + " 个降级期间下单的用户回填进 Redis");
+                fixed.add("已按 MySQL 有效订单重建 Redis 已购计数（" + dbUserCounts.size() + " 人）");
             }
+
             m.put("fixed", fixed);
             log.warn("对账修复 activityId={} 动作={}", activityId, fixed);
         } else if (!problems.isEmpty()) {
@@ -172,10 +174,7 @@ public class ReconcileService {
         return list.subList(0, n).toString() + (list.size() > n ? " ..." : "");
     }
 
-    /**
-     * 定时对账。默认只发现不修复 —— 自动修正在压测进行中会把数据改坏。
-     * 生产上的做法是：定时对账只告警（发到群里/监控），人工确认后再执行修复脚本。
-     */
+    /** 定时对账默认仅检测告警，避免在压测/流量高峰期间误改过程状态 */
     @Scheduled(fixedDelayString = "${seckill.reconcile.interval-ms:60000}")
     public void scheduledReconcile() {
         if (!props.getReconcile().isEnabled()) {

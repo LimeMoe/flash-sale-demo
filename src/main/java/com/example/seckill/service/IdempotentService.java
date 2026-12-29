@@ -5,27 +5,15 @@ import org.slf4j.LoggerFactory;
 import org.springframework.dao.DataAccessException;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
+import org.springframework.util.StringUtils;
 
-import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
 /**
- * 幂等：同一个请求（同一个 requestId）不管发多少次，只产生一单。
+ * 基于 Redis SETNX 的请求级幂等控制（区分首次、处理中、已完成）。
  *
- * 为什么需要它？秒杀里最常见的线上事故是「用户点了一次，订单扣了两次」。
- * 原因通常是网络超时：用户点了，服务端处理完了，但响应在返回路上丢了，
- * 用户看到转圈就再点一次 —— 服务端收到两个一模一样的请求，扣两次库存。
- * 唯一索引能兜住「同一用户同一活动只能下一单」，但兜不住「同一用户抢两件商品」，
- * 也兜不住「扣库存成功、写订单失败」之后的重试。所以要在入口做幂等。
- *
- * 实现：SET NX（不存在才写入）。第一个请求写进去并拿到锁，后续的会失败，
- * 失败时去读一下当前值是「处理中」还是「已经出结果了」，直接返回结果给用户。
- *
- * ⚠️ 这个实现有三个已知的边界，被问到要主动说出来（说出来是加分，被问出来是减分）：
- *   1. 只覆盖 Redis 里 TTL 内的时间窗（这里 10 分钟），超时后的重试仍可能重复；
- *   2. 我们写完 Redis 才去写数据库，中间宕机会留下「处理中」的僵尸 key，
- *      用户会一直收到「处理中」。生产上要配一个定时清理，或者把状态写进数据库；
- *   3. 单靠 Redis 不是绝对的，真正的强幂等要靠数据库唯一索引兜底（我们已经有了）。
+ * <p>已知边界：Redis 仅覆盖 TTL 时间窗（10 分钟），且极端情况下若占坑后进程崩溃会留下短暂的
+ * __PENDING__ key；最终强一致性仍由 MySQL 唯一索引兜底。
  */
 @Service
 public class IdempotentService {
@@ -49,9 +37,7 @@ public class IdempotentService {
     /**
      * 尝试占位。
      *
-     * @return 返回 null 表示「首次请求，你去干活」；
-     *         返回 "__PENDING__" 表示「上一个请求还没处理完」；
-     *         返回订单号表示「这个请求之前已经成功过，直接把这个结果还给他」。
+     * @return null=首次请求；"__PENDING__"=上一请求处理中；其余=已完成的历史订单号
      */
     public String tryLock(long userId, String requestId) {
         String k = key(userId, requestId);
@@ -63,14 +49,15 @@ public class IdempotentService {
             String prev = redis.opsForValue().get(k);
             return prev == null ? null : prev;
         } catch (DataAccessException e) {
-            // Redis 挂了：幂等失效但下单还得继续。这是「降级」，务必想清楚取舍。
-            log.warn("幂等组件不可用，本次不做幂等校验 userId={} requestId={}", userId, requestId, e);
+            log.warn("幂等组件不可用，降级放行 userId={} requestId={}", userId, requestId, e);
             return null;
         }
     }
 
-    /** 处理成功，把订单号写回去，这样重试的请求能拿到同一个结果 */
     public void finish(long userId, String requestId, String orderNo) {
+        if (!StringUtils.hasText(requestId)) {
+            return;
+        }
         try {
             redis.opsForValue().set(key(userId, requestId), orderNo, TTL_MINUTES, TimeUnit.MINUTES);
         } catch (DataAccessException e) {
@@ -78,8 +65,10 @@ public class IdempotentService {
         }
     }
 
-    /** 业务失败（售罄、超限），释放占位，允许用户重试 */
     public void release(long userId, String requestId) {
+        if (!StringUtils.hasText(requestId)) {
+            return;
+        }
         try {
             redis.delete(key(userId, requestId));
         } catch (DataAccessException e) {
@@ -87,24 +76,12 @@ public class IdempotentService {
         }
     }
 
-    public boolean isPending(String state) {
-        return PENDING.equals(state);
+    /** 按订单关联的 requestId 精确删除幂等键，避免使用阻塞式 KEYS 扫描或误删其他活动键 */
+    public void clear(long userId, String requestId) {
+        release(userId, requestId);
     }
 
-    /**
-     * 订单被取消时，把这个用户所有的幂等占位清掉，否则他永远买不了（每个新 requestId 都会被当成重复请求）。
-     * <p>
-     * 用 keys 扫描在生产上是要避免的（O(N) 且阻塞），这里订单量小可以用。
-     * 生产做法：把 requestId 一起存进订单表，取消时按 (userId, requestId) 精确删除。
-     */
-    public void clearAll(long userId) {
-        try {
-            Set<String> keys = redis.keys(PREFIX + userId + ":*");
-            if (keys != null && !keys.isEmpty()) {
-                redis.delete(keys);
-            }
-        } catch (DataAccessException e) {
-            log.warn("幂等占位清理失败 userId={}", userId, e);
-        }
+    public boolean isPending(String state) {
+        return PENDING.equals(state);
     }
 }

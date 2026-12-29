@@ -18,16 +18,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * 队列消费者：从 Redis List 里取任务，落库，把结果写回 Redis。
- *
- * 为什么用 Redis List 而不是 RocketMQ / Kafka？
- * 对于「学生项目 + 本地跑」这个前提，引入 MQ 意味着你要装一个中间件、配一堆依赖，
- * 而收益只是「更专业一点」。Redis List 的 BRPOP 已经是阻塞式消费，能做削峰，
- * 而且你本来就有 Redis —— 零额外成本。生产上确实该用 MQ（事务消息、死信、重试、监控），
- * 面试时你要能说出这个取舍，而不是说「我们项目用 Redis 就够了」。
- *
- * 为什么用 LPUSH + BRPOP（而不是 RPUSH + BLPOP）？
- * LPUSH 从左进、BRPOP 从右出，等于 FIFO 队列；反过来就是 LIFO 栈，先来的请求永远排最后。
+ * v3 异步下单队列消费者：基于 Redis List（LPUSH + BRPOP）实现 FIFO 削峰落库。
+ * 重试与死信能力由 v4 的 RocketMQ 链路承担。
  */
 @Component
 public class OrderQueueConsumer {
@@ -86,9 +78,7 @@ public class OrderQueueConsumer {
                 // BRPOP：队列空的时候会阻塞在 Redis 上，不占 CPU，有新任务立刻被唤醒
                 payload = redis.opsForList().rightPop(queueKey, timeout, TimeUnit.SECONDS);
             } catch (DataAccessException e) {
-                // 队列空的时候 BRPOP 会阻塞 timeout 秒，如果阻塞时长 > spring.data.redis.timeout，
-                // Redis 客户端会先抛「command timed out」。这不是故障，就是队列里没消息。
-                // 生产上应该让命令超时 > 阻塞时长，这里按「没消息」处理，免得每 2 秒刷一行 WARN。
+                // BRPOP 阻塞时间大于 Lettuce 命令超时时会抛超时异常，按空轮询处理
                 String msg = e.getMessage();
                 if (msg != null && msg.contains("timed out")) {
                     continue;
@@ -121,6 +111,7 @@ public class OrderQueueConsumer {
         long userId;
         long activityId;
         String ticket = p[2];
+        String requestId = p.length >= 4 && !p[3].isBlank() ? p[3] : null;
         try {
             userId = Long.parseLong(p[0]);
             activityId = Long.parseLong(p[1]);
@@ -131,18 +122,15 @@ public class OrderQueueConsumer {
 
         try {
             Activity activity = seckillService.requireActivity(activityId);
-            String orderNo = seckillService.persistOrder(userId, activity);
+            String orderNo = seckillService.persistOrder(userId, activity, requestId, ticket, true);
             asyncOrderService.writeResult(ticket, "SUCCESS", orderNo, "下单成功");
             consumed.incrementAndGet();
         } catch (BizException e) {
-            // 售罄 / 重复下单，属于正常业务失败。persistOrder 内部已经把 Redis 库存补偿回去了
             asyncOrderService.writeResult(ticket, "FAILED", null, e.getMessage());
             failed.incrementAndGet();
         } catch (Exception e) {
-            // 数据库挂了这种，消息已经出队了，只能记日志 + 让对账任务去发现差异。
-            // 生产上这里要进死信队列并告警，这也是「Redis 当队列」比 MQ 差的地方之一。
             log.error("消费失败 ticket={} payload={}", ticket, payload, e);
-            asyncOrderService.writeResult(ticket, "FAILED", null, "系统繁忙，请联系客服");
+            asyncOrderService.writeResult(ticket, "FAILED", null, "系统繁忙，请稍后重试");
             failed.incrementAndGet();
         }
     }
