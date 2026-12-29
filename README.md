@@ -46,12 +46,32 @@
 - **单元测试（Maven + JUnit 5 + Mockito）**：16 项测试全部通过（`mvn test`），覆盖 `SeckillService`（重复 ticket 幂等、并发冲突回滚且不污染 Redis、DB 售罄原子回滚、脚本异常与连接降级区分）、`ReconcileService`（脏值/计数不一致修复与数值回填）、`MqOrderService`（IP 限流、处理中冲突、重复消费跳过、延迟关单并发保护）、`OrderEventConsumer`（双消费组事件去重）和 `IdempotentService`（状态机与精确清理）。
 - **Redis Lua 脚本实测**：已通过本机 `redis-server.exe` + `redis-cli --eval` 验证 `seckill.lua`（未预热 `-1` / 首次 `0` / 重复 `2` / 售罄 `1` / 数值回填 `2`）、`rollback.lua`（库存恢复、计数归零删除 field、缺失库存不重建）和 `rate_limit.lua`（令牌桶放行与限流）。
 
-## 压测说明（待本机启动全量中间件后实测回填）
+## 本机实测压测与功能校验
 
-压测脚本位于 `stress/stress.py`（HTTP Keep-Alive 长连接，避免将 TCP 建连开销误计入服务端耗时），支持 `v1 / v2 / v3 / v4 / ratelimit / idem / reconcile`。本轮修改后需在本机启动 MySQL 8、Redis、RocketMQ 与 Kafka 后重新压测并回填实测数据：
+测试环境：`Windows 11 / JDK 21 / Maven 3.9.11 / AMD Ryzen 7 5800H (8C16T) / 16GB RAM / MySQL 8.0 / Redis`；脚本：`stress/stress.py`（HTTP Keep-Alive 长连接，避免将 TCP 建连开销误计入服务端耗时），压测参数：**3000 请求 / 200 并发 / 1000 初始库存**。
+
+| 版本 | 说明 | 成功订单 | 超卖 | QPS | 平均 | P95 | P99 | 最大 | 后台落库 |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| v1 | 无并发保护基线 | 2999* | +1999 | 741 | 259.3ms | 473.9ms | 575.3ms | 818.1ms | 同步 |
+| v2 | Redis Lua + MySQL 事务同步落库 | 1000 | 0 | 727 | 266.2ms | 440.9ms | 545.1ms | 916.3ms | 同步 |
+| v3 | Redis 队列异步削峰（接单阶段） | 1000 | 0 | 835 | 229.4ms | 257.8ms | 269.7ms | 271.7ms | 0.28s |
+| v4 | RocketMQ 削峰（本轮未启动 Broker） | 0 | 0 | - | - | - | - | - | 未实测** |
+
+> `*` v1 压测后 MySQL 剩余库存 `938`、累计订单 `2999`（`2999 + 938 = 3937`，超卖 `1999` 单）；另 1 笔返回 `4004`（高并发下毫秒时间戳 + 4 位随机数订单号碰撞命中 `uk_order_no` 唯一索引）。  
+> `**` 本轮执行 v4 时未启动 RocketMQ Broker，3000 笔请求全部快速失败返回 `5002`，压测后 MySQL 与 Redis 库存均保持 `1000`、订单 `0`（验证了未连接时 fail-fast 且不脏扣库存）；RocketMQ 在线压测数据待启动 `start-mq.bat` 后补测。
+
+**关键结论**：
+- **防超卖闭环有效**：v2 与 v3 均精确成交 `1000` 单、返回 `2000` 笔 `4001`（已售罄），MySQL 与 Redis 剩余库存均为 `0`，超卖为 `0`。
+- **削峰显著压低长尾延迟**：v3 接单阶段相比 v2 同步落库，QPS 由 `727` 提升至 `835`（**+14.9%**），P99 由 `545.1ms` 降至 `269.7ms`（**-50.5%**），最大耗时由 `916.3ms` 降至 `271.7ms`；后台 4 线程 `0.28s` 完成全部 `1000` 笔订单落库（`0` 失败）。
+
+**功能校验结果（实测）**：
+- `ratelimit 30`（`userId=1`，桶容量 `10`、每秒补 `5`）：`0 成功` 1 次、`4003 超过限购` 9 次、`4009 被限流` 20 次，限流与限购分层生效。
+- `idem`：同 `requestId` 连续提交 2 次均返回同一订单号 `SK17985142696917987`；第 3 次不带 `requestId` 被 Redis 已购记录拦截（`4003`）；库存 `1000 → 999`、订单 `0 → 1`。
+- `reconcile`：`totalStock=1000, dbStock=999, orderCount=1, redisStock=999, redisUserCount=1, dbUserCount=1, balanced=True`。
+
+复现命令：
 
 ```bash
-# 环境示例：Windows 11 / JDK 21 / Maven 3.9.11 / AMD Ryzen 7 5800H / 16GB RAM
 python stress/stress.py v1 3000 200
 python stress/stress.py v2 3000 200
 python stress/stress.py v3 3000 200
@@ -60,13 +80,6 @@ python stress/stress.py ratelimit 30
 python stress/stress.py idem
 python stress/stress.py reconcile
 ```
-
-| 版本 | 说明 | 成功订单 | 超卖 | QPS | P99 |
-|---|---|---|---|---|---|
-| v1 | 无并发保护基线 | 待实测回填 | 待实测回填 | 待实测回填 | 待实测回填 |
-| v2 | Redis Lua + MySQL 事务同步落库 | 待实测回填 | 待实测回填 | 待实测回填 | 待实测回填 |
-| v3 | Redis 队列削峰（接单阶段） | 待实测回填 | 待实测回填 | 待实测回填 | 待实测回填 |
-| v4 | RocketMQ 削峰（接单阶段） | 待实测回填 | 待实测回填 | 待实测回填 | 待实测回填 |
 
 ## 快速启动
 
