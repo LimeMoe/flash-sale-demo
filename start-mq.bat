@@ -18,6 +18,24 @@ echo   启动消息队列（RocketMQ + Kafka）
 echo ==================================================
 echo.
 
+REM ============================================================
+REM  重复启动检测：已监听的服务直接跳过，避免端口占用与文件锁冲突
+REM ============================================================
+set "SKIP_NS=0"
+set "SKIP_BROKER=0"
+set "SKIP_KAFKA=0"
+netstat -ano | findstr /C:":9876" | findstr "LISTENING" >nul 2>&1
+if not errorlevel 1 set "SKIP_NS=1"
+netstat -ano | findstr /C:":10911" | findstr "LISTENING" >nul 2>&1
+if not errorlevel 1 set "SKIP_BROKER=1"
+netstat -ano | findstr /C:":9092" | findstr "LISTENING" >nul 2>&1
+if not errorlevel 1 set "SKIP_KAFKA=1"
+
+if "%SKIP_NS%"=="1" echo [SKIP] NameServer already running on 9876
+if "%SKIP_BROKER%"=="1" echo [SKIP] Broker already running on 10911
+if "%SKIP_KAFKA%"=="1" echo [SKIP] Kafka already running on 9092
+echo.
+
 if not exist "%JAVA_HOME%\bin\java.exe" (
     echo [错误] 找不到 JDK：%JAVA_HOME%
     echo         请把本文件里的 JAVA_HOME 改成你机器上的 JDK 11 目录
@@ -36,16 +54,32 @@ if not exist "%KAFKA_HOME%\bin\windows\kafka-server-start.bat" (
 )
 
 echo [1/4] 启动 RocketMQ NameServer (9876) ...
-start "RocketMQ-NameServer" /min cmd /c "cd /d %ROCKETMQ_HOME%\bin && mqnamesrv.cmd"
-timeout /t 6 /nobreak >nul
+if "%SKIP_NS%"=="1" (
+    echo       已跳过
+) else (
+    start "RocketMQ-NameServer" /min cmd /c "cd /d %ROCKETMQ_HOME%\bin && mqnamesrv.cmd"
+    timeout /t 6 /nobreak >nul
+)
 
 echo [2/4] 启动 RocketMQ Broker (10911) ...
-start "RocketMQ-Broker" /min cmd /c "cd /d %ROCKETMQ_HOME%\bin && mqbroker.cmd -n 127.0.0.1:9876 -c %ROCKETMQ_HOME%\conf\broker.conf"
-timeout /t 10 /nobreak >nul
+if "%SKIP_BROKER%"=="1" (
+    echo       已跳过
+) else (
+    start "RocketMQ-Broker" /min cmd /c "cd /d %ROCKETMQ_HOME%\bin && mqbroker.cmd -n 127.0.0.1:9876 -c %ROCKETMQ_HOME%\conf\broker.conf"
+    timeout /t 10 /nobreak >nul
+)
 
 echo [3/4] 启动 Kafka (9092) ...
-start "Kafka" /min cmd /c "cd /d %KAFKA_HOME% && set ""KAFKA_HEAP_OPTS=-Xmx512m -Xms256m"" && bin\windows\kafka-server-start.bat config\kraft\server.properties"
-timeout /t 12 /nobreak >nul
+REM Heap must be set in the parent process. Inside cmd /c "..." the quotes get
+REM stripped, leaving it empty; then kafka-server-start.bat falls back to wmic
+REM (removed in Win11 24H2+) and exits silently.
+if "%SKIP_KAFKA%"=="1" (
+    echo       已跳过
+) else (
+    set "KAFKA_HEAP_OPTS=-Xmx512m -Xms256m"
+    start "Kafka" /min /D "%KAFKA_HOME%" cmd /c "bin\windows\kafka-server-start.bat config\kraft\server.properties"
+    timeout /t 12 /nobreak >nul
+)
 
 echo [4/4] 预建 RocketMQ Topic ...
 cd /d "%ROCKETMQ_HOME%\bin"

@@ -23,7 +23,8 @@ if exist "%ROCKETMQ_HOME%\bin\mqshutdown.cmd" (
 
 echo.
 echo 剩下的兜底：如果端口还占着，按 PID 结束进程
-for /f "tokens=5" %%p in ('netstat -ano ^| findstr /C:":9876" /C:":10911" /C:":9092" ^| findstr "LISTENING"') do (
+REM 9093 是 Kafka 的 controller 端口，只杀 9092 会留下残留进程
+for /f "tokens=5" %%p in ('netstat -ano ^| findstr /C:":9876" /C:":10911" /C:":9092" /C:":9093" ^| findstr "LISTENING"') do (
     echo   结束进程 PID=%%p
     taskkill /F /PID %%p >nul 2>&1
 )
